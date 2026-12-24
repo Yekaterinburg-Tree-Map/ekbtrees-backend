@@ -1,0 +1,122 @@
+name: Java 17 rebuild (isolated CI)
+on:
+  push:
+    branches:
+      - security/java17-ci
+permissions:
+  contents: read
+concurrency:
+  group: java17-rebuild-ci
+  cancel-in-progress: true
+jobs:
+  build-and-smoke-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BASE_IMAGE: eclipse-temurin:17-jre-noble@sha256:f6a19c1962bad247c71c7a265ea3bd4798a09791fd09b5b43ef91cca6c70902e
+      DB_IMAGE: postgis/postgis:12-3.0-alpine@sha256:f51c1b0cefa570ef309f427473bbe5a56083540c95d1c140eecb9239c9a8cdd0
+      S3_IMAGE: adobe/s3mock:2.1.29@sha256:8435f6d9c0f76dfb7cf97d496ce66051074211ad665b6383bf0a81e0d94ec57a
+      CURL_IMAGE: curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build application jars from source
+        run: mvn -B -ntp -Dmaven.test.skip=true -pl backend/api,backend/auth -am package
+      - name: Build local runtime images (never push)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for service in api auth; do
+            context="$(mktemp -d)"
+            cp "backend/$service/target/$service-1.0.0-SNAPSHOT.jar" "$context/application.jar"
+            cat > "$context/Dockerfile" <<'DOCKERFILE'
+          ARG BASE_IMAGE
+          FROM ${BASE_IMAGE}
+          WORKDIR /app
+          RUN chown 1000:1000 /app
+          COPY --chown=1000:1000 application.jar /app/application.jar
+          ENV LOGGING_FILE_NAME=/app/application.log LOGGING_FILE_PATH=/app
+          USER 1000:1000
+          ENTRYPOINT ["java", "-jar", "/app/application.jar"]
+          DOCKERFILE
+            docker build --pull --build-arg "BASE_IMAGE=$BASE_IMAGE" --tag "ekbtrees-ci-$service:${GITHUB_SHA}" "$context"
+            docker run --rm --network none --entrypoint java "ekbtrees-ci-$service:${GITHUB_SHA}" -version
+            rm -rf "$context"
+          done
+      - name: Start disposable isolated services and smoke test
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Test database and object store fixtures follow the repository's existing test setup.
+          # They are disposable and deliberately not candidates for production deployment.
+          docker pull "$DB_IMAGE"
+          docker pull "$S3_IMAGE"
+          docker pull "$CURL_IMAGE"
+          docker network create --internal ekbtrees-ci
+          docker run -d --name postgres --network ekbtrees-ci \
+            -e POSTGRES_DB=ectm -e POSTGRES_USER=ectm -e POSTGRES_PASSWORD=ci-local-only "$DB_IMAGE"
+          docker run -d --name s3 --network ekbtrees-ci -e initialBuckets=treeshelp "$S3_IMAGE"
+          for attempt in $(seq 1 60); do
+            if docker exec postgres pg_isready -h 127.0.0.1 -U ectm -d ectm; then break; fi
+            if [[ "$attempt" == 60 ]]; then exit 1; fi
+            sleep 2
+          done
+          common=(
+            --network ekbtrees-ci
+            -e DATASOURCE_URL=jdbc:postgresql://postgres:5432/ectm
+            -e DATASOURCE_LOGIN=ectm
+            -e DATASOURCE_PASSWORD=ci-local-only
+            -e ACCESS_TOKEN_SECRET=ci-local-only-access-token-not-for-production
+            -e PASSWORDS_SALT=ci-local-only-salt
+          )
+          docker run -d --name auth "${common[@]}" \
+            -e VK_APP_ID=1 -e VK_APP_SECRET_KEY=ci-local-only \
+            -e FB_APP_ID=1 -e FB_APP_SECRET_KEY=ci-local-only \
+            -e BASE_URL=http://auth:8081 \
+            -e REFRESH_TOKEN_SECRET=ci-local-only-refresh-token-not-for-production \
+            -e SUPERUSER_PASSWORD=ci-local-only-superuser \
+            "ekbtrees-ci-auth:${GITHUB_SHA}"
+          request() {
+            docker run --rm --network ekbtrees-ci "$CURL_IMAGE" --fail --silent --show-error --max-time 10 "$@"
+          }
+          wait_health() {
+            for attempt in $(seq 1 60); do
+              if request "$1" 2>/dev/null | jq -e '.status == "UP"' >/dev/null; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+          wait_health http://auth:8081/auth/actuator/health
+          docker run -d --name api "${common[@]}" \
+            -e S3_HOST=http://s3:9090 -e S3_REGION=us-east-1 \
+            -e S3_ACCESS_KEY_ID=ci-local-only -e S3_SECRET_ACCESS_KEY=ci-local-only \
+            "ekbtrees-ci-api:${GITHUB_SHA}"
+          wait_health http://api:8080/api/actuator/health
+          request 'http://api:8080/api/tree-map-info/get-in-region?x1=55&y1=55&x2=56&y2=56' | jq -e 'type == "array"'
+          request -H 'Content-Type: application/json' \
+            --data '{"firstName":"CI","lastName":"Fixture","email":"ci-fixture@example.invalid","password":"ci-local-only-password"}' \
+            http://auth:8081/auth/register >/dev/null
+          request -u 'ci-fixture@example.invalid:ci-local-only-password' -D - -o /dev/null \
+            http://auth:8081/auth/login -X POST > "${RUNNER_TEMP}/login-headers"
+          grep -qi '^Set-Cookie: AccessToken=' "${RUNNER_TEMP}/login-headers"
+          grep -qi '^Set-Cookie: RefreshToken=' "${RUNNER_TEMP}/login-headers"
+          rm -f "${RUNNER_TEMP}/login-headers"
+          echo "Smoke checks passed: database/health endpoints, map query, registration, login."
+      - name: Diagnostics on failure
+        if: failure()
+        shell: bash
+        run: |
+          for service in postgres s3 auth api; do
+            docker logs --tail 120 "$service" 2>&1 || true
+          done
+      - name: Remove temporary containers and network
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f api auth s3 postgres 2>/dev/null || true
+          docker network rm ekbtrees-ci 2>/dev/null || true

@@ -11,7 +11,7 @@ concurrency:
 jobs:
   build-and-smoke-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       BASE_IMAGE: eclipse-temurin:17-jre-noble@sha256:f6a19c1962bad247c71c7a265ea3bd4798a09791fd09b5b43ef91cca6c70902e
       DB_IMAGE: postgis/postgis:12-3.0-alpine@sha256:f51c1b0cefa570ef309f427473bbe5a56083540c95d1c140eecb9239c9a8cdd0
@@ -79,7 +79,7 @@ jobs:
             -e FB_APP_ID=1 -e FB_APP_SECRET_KEY=ci-local-only \
             -e BASE_URL=http://auth:8081 \
             -e REFRESH_TOKEN_SECRET=ci-local-only-refresh-token-not-for-production \
-            -e SUPERUSER_PASSWORD=ci-local-only-superuser \
+            -e SUPERUSER_PASSWORD=ItIsChangedInProduction \
             "ekbtrees-ci-auth:${GITHUB_SHA}"
           request() {
             docker run --rm --network ekbtrees-ci "$CURL_IMAGE" --fail --silent --show-error --max-time 10 "$@"
@@ -107,6 +107,17 @@ jobs:
           grep -qi '^Set-Cookie: RefreshToken=' "${RUNNER_TEMP}/login-headers"
           rm -f "${RUNNER_TEMP}/login-headers"
           echo "Smoke checks passed: database/health endpoints, map query, registration, login."
+      - name: Run existing REST integration suite
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Only the disposable Docker network is used, never production addresses.
+          export API_BASE_URI="http://$(docker inspect --format '{{(index .NetworkSettings.Networks "ekbtrees-ci").IPAddress}}' api)"
+          export AUTH_BASE_URI="http://$(docker inspect --format '{{(index .NetworkSettings.Networks "ekbtrees-ci").IPAddress}}' auth)"
+          export API_PORT=8080 AUTH_PORT=8081
+          curl --noproxy '*' -fsS "$API_BASE_URI:$API_PORT/api/actuator/health" | jq -e '.status == "UP"'
+          curl --noproxy '*' -fsS "$AUTH_BASE_URI:$AUTH_PORT/auth/actuator/health" | jq -e '.status == "UP"'
+          mvn -B -ntp -f backend/rest-tests/pom.xml test
       - name: Diagnostics on failure
         if: failure()
         shell: bash

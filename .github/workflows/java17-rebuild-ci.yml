@@ -118,6 +118,27 @@ jobs:
           curl --noproxy '*' -fsS "$API_BASE_URI:$API_PORT/api/actuator/health" | jq -e '.status == "UP"'
           curl --noproxy '*' -fsS "$AUTH_BASE_URI:$AUTH_PORT/auth/actuator/health" | jq -e '.status == "UP"'
           mvn -B -ntp -f backend/rest-tests/pom.xml test
+      - name: Package the exact tested images for a manual rollout
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # No registry push or deploy. Package only the tested images and a checksum.
+          mkdir -p "$RUNNER_TEMP/java17-candidate"
+          cd "$RUNNER_TEMP/java17-candidate"
+          docker image save "ekbtrees-ci-api:${GITHUB_SHA}" "ekbtrees-ci-auth:${GITHUB_SHA}" | gzip -n > images.tar.gz
+          docker image inspect --format '{{.Id}} {{.RepoTags}} {{.Os}}/{{.Architecture}}' \
+            "ekbtrees-ci-api:${GITHUB_SHA}" "ekbtrees-ci-auth:${GITHUB_SHA}" > image-identities.txt
+          printf '%s\n' "$GITHUB_SHA" > source-commit.txt
+          sha256sum images.tar.gz image-identities.txt source-commit.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Retain the tested candidate as a temporary CI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: java17-tested-images-${{ github.sha }}
+          path: ${{ runner.temp }}/java17-candidate/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
       - name: Diagnostics on failure
         if: failure()
         shell: bash
